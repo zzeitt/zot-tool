@@ -1,7 +1,7 @@
 ---
 name: zot-tool
 description: Zotero 文献库命令行管理工具
-version: 2.5.5
+version: 2.5.6
 ---
 # Zot Tool - Zotero 文献管理工具
 
@@ -13,6 +13,16 @@ Zotero 文献库命令行管理工具，支持高级搜索、标签过滤、Coll
 - `ZOTERO_LIBRARY_ID` 环境变量已设置（你的 Zotero Library ID）
 - Library Type: user
 - `ZOTERO_WEBDAV_URL/USER/PASS`：坚果云 WebDAV 端点及凭证（附件上传必需）
+
+**凭证文件自动加载（v2.5.6+）**：`scripts/zot.py` 与 `scripts/zot_guard.py` 启动时会自动读取
+dotenv 文件补齐环境变量，**不需要调用方先 `source`**：
+
+- 路径优先级：`ZOTERO_ENV_FILE` > `~/.config/zot-tool/env`
+- **只补未设置的变量**，已存在的环境变量永远优先（CI / 临时覆盖不受影响）
+- 只解析 `KEY=VALUE`，**不 eval**；支持 `export` 前缀、成对引号、行内 `#` 注释
+- 文件缺失 / 无权限 → 静默跳过，行为与旧版一致
+
+因此 agent、定时任务、其他 bot 直接 `python3 scripts/zot.py ...` 即可，无需记得加载凭据。
 
 ### 本地数据目录（**不在仓库内**）
 
@@ -471,6 +481,20 @@ alias zot="python3 scripts/zot.py"
   写入被拒后 `generated_ts` 不更新 → 每次都判定词表过期 → 弹窗自锁（2026-11-25 修复）
 
 ## 版本历史
+
+### v2.5.6 — 凭证文件自动加载
+
+- **问题**：凭证按 unix 用户共享存放在 `~/.config/zot-tool/env`，登录 shell 不 export，
+  裸 `env` 看不到。每个调用方（agent / 定时任务 / 其他 bot）都得先
+  `set -a; . ~/.config/zot-tool/env; set +a`，忘一次就是「需要 ZOTERO_LIBRARY_ID」退出码 1。
+- **修复**：`zot.py` 与 `zot_guard.py` 启动时调用 `_load_env_file()`，路径优先级
+  `ZOTERO_ENV_FILE` > `~/.config/zot-tool/env`。**只补未设置的变量**（显式环境变量永远优先），
+  只解析 `KEY=VALUE` 不 eval，支持 `export` 前缀 / 成对引号 / 行内 `#` 注释；文件缺失静默跳过。
+- `_clean_env_value()` 处理行内注释：引号值取到闭合引号（值里可含 `#`），
+  无引号值取到第一个空白或 `#` 之前。首版用 `str.strip('"')` 把
+  `ZOTERO_LIBRARY_TYPE="user"   # 注释` 解析成整段字符串，导致 CLI 报
+  `ZOTERO_LIBRARY_TYPE must be 'user' or 'group'` —— 已修。
+- 实测：不带 source 直接跑 `zot_guard.py`（退出码 0）与 `zot.py tag list` 均正常。
 
 ### v2.5.4 — 词表落盘不再触发删除保护弹窗
 
