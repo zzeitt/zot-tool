@@ -21,6 +21,50 @@ except ImportError:
 
 IS_WINDOWS = sys.platform == "win32"
 
+def _clean_env_value(raw):
+    """取 KEY=VALUE 右边的值：去行内注释，去成对引号。
+
+    引号值取到闭合引号为止（值里可以含 `#`）；
+    无引号值取到第一个空白或 `#` 之前（dotenv 惯例）。
+    """
+    s = raw.strip()
+    if s[:1] in ('"', "'"):
+        q = s[0]
+        end = s.find(q, 1)
+        return s[1:end] if end != -1 else s[1:]
+    return re.match(r"[^\s#]*", s).group(0)
+
+
+def _load_env_file():
+    """从 dotenv 文件补齐环境变量（不覆盖已存在的值，不执行任何代码）。
+
+    路径优先级：ZOTERO_ENV_FILE > ~/.config/zot-tool/env。
+    为什么需要：凭证按 unix 用户共享存放，登录 shell 不会 export，
+    裸 `env` 看不到，每个调用方（agent / 定时任务 / 其他 bot）都要自己 source 一遍。
+    只解析 KEY=VALUE、不 eval —— 配置文件内容永远不进解释器。
+    """
+    path = os.environ.get("ZOTERO_ENV_FILE") or os.path.expanduser("~/.config/zot-tool/env")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                if "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                key = key.strip()
+                val = _clean_env_value(val)
+                if key and key not in os.environ:
+                    os.environ[key] = val
+    except OSError:
+        pass
+
+
+_load_env_file()
+
 def _get_temp_dir():
     """Get platform-appropriate temp directory"""
     if IS_WINDOWS:

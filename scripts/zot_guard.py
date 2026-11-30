@@ -38,6 +38,46 @@ try:
 except ImportError:
     sys.exit("❌ 需要 pyzotero：apk add py3-pyzotero 或 pip install pyzotero")
 
+
+def _clean_env_value(raw):
+    """取 KEY=VALUE 右边的值：去行内注释，去成对引号（与 zot.py 保持一致）。"""
+    s = raw.strip()
+    if s[:1] in ('"', "'"):
+        q = s[0]
+        end = s.find(q, 1)
+        return s[1:end] if end != -1 else s[1:]
+    return re.match(r"[^\s#]*", s).group(0)
+
+
+def _load_env_file():
+    """从 dotenv 文件补齐环境变量（不覆盖已存在的值，不执行任何代码）。
+
+    路径优先级：ZOTERO_ENV_FILE > ~/.config/zot-tool/env。
+    与 zot.py 里的同名函数保持一致：凭证按 unix 用户共享存放，
+    登录 shell 不 export，调用方不该被要求先 source 一遍。
+    """
+    path = os.environ.get("ZOTERO_ENV_FILE") or os.path.expanduser("~/.config/zot-tool/env")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                if "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                key = key.strip()
+                val = _clean_env_value(val)
+                if key and key not in os.environ:
+                    os.environ[key] = val
+    except OSError:
+        pass
+
+
+_load_env_file()
+
 CACHE_PATH = os.environ.get("ZOTERO_GUARD_CACHE", "/tmp/zot-guard-cache.json")
 # 全量扫描实测 4 分钟（4,254 条 / 54 页），300s 的 TTL 意味着几乎每次
 # 归档都要重扫一遍。默认放宽到 1 小时，可用 ZOTERO_GUARD_TTL 覆盖。
