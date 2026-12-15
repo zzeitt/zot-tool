@@ -2427,6 +2427,8 @@ def find_best_collection(title, description, url=None, body_text=None,
         text_keywords=text_keywords,
         extract_coll_keywords=_extract_collection_keywords,
         url_title_guard=_is_url,
+        domain_resolver=_domain_subcoll_name,
+        keyword_extractor=_title_keywords,
     )
     return decision.chosen
 
@@ -2452,6 +2454,8 @@ def explain_classification(title, description, url=None, body_text=None,
         text_keywords=_extract_text_keywords(text),
         extract_coll_keywords=_extract_collection_keywords,
         url_title_guard=_is_url,
+        domain_resolver=_domain_subcoll_name,
+        keyword_extractor=_title_keywords,
     )
     return decision
 

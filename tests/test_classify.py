@@ -52,6 +52,31 @@ CANDIDATES = [
 ]
 
 
+
+
+# Local resolvers for tests that expect real signals without importing zot
+# (zot.py does sys.exit(1) on missing env vars and would poison sys.modules).
+import re as _re
+from urllib.parse import urlparse as _urlparse
+
+_TEST_DOMAINS = {"news.ycombinator.com": "hn", "ycombinator.com": "hn",
+                 "github.com": "github", "arxiv.org": "arxiv"}
+_TEST_STOP = {"the", "a", "of", "in", "on", "to", "and", "for"}
+
+
+def _domain_resolver(url):
+    netloc = _urlparse(url).netloc.lower()
+    for dom, sub in _TEST_DOMAINS.items():
+        if netloc == dom or netloc.endswith("." + dom):
+            return sub
+    return None
+
+
+def _keyword_extractor(text):
+    return {w.casefold() for w in _re.findall(r"[A-Za-z]+", text)
+            if len(w) >= 2 and w.casefold() not in _TEST_STOP}
+
+
 # ---------------------------------------------------------------------------
 # Pure data-class tests (no zot needed)
 # ---------------------------------------------------------------------------
@@ -108,21 +133,23 @@ class TestConstants:
 # ---------------------------------------------------------------------------
 
 class TestExtractSignals:
-    def test_returns_signals_for_title(self, zot):
+    def test_returns_signals_for_title(self):
         """PR 2: title signal is extracted."""
         article = ArticleInput(
             url="https://example.com",
             title="FLT: Anthropic has beaten me to it",
             description="I guess technically...",
         )
-        signals = extract_signals(article)
+        signals = extract_signals(article, domain_resolver=_domain_resolver,
+                                  keyword_extractor=_keyword_extractor)
         assert signals, "expected at least a title signal"
         sources = {s.source for s in signals}
         assert "title" in sources
 
-    def test_empty_inputs_gives_no_signals(self, zot):
+    def test_empty_inputs_gives_no_signals(self):
         a = ArticleInput(url="", title="", description="")
-        assert extract_signals(a) == []
+        assert extract_signals(a, domain_resolver=_domain_resolver,
+                               keyword_extractor=_keyword_extractor) == []
 
 
 # ---------------------------------------------------------------------------
@@ -163,9 +190,11 @@ class TestScoreCollection:
 # ---------------------------------------------------------------------------
 
 class TestClassifyOrchestrator:
-    def test_returns_decision(self, zot):
+    def test_returns_decision(self):
         a = ArticleInput(url="", title="Lean", description="Mathlib")
-        decision = classify(a, candidates=CANDIDATES)
+        decision = classify(a, candidates=CANDIDATES,
+                            domain_resolver=_domain_resolver,
+                            keyword_extractor=_keyword_extractor)
         assert isinstance(decision, ClassificationDecision)
         assert decision.signals, "PR 2: signals are now extracted"
         assert decision.signature_used is False

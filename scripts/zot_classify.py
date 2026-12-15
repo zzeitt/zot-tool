@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -73,9 +75,10 @@ SIGNATURE_TTL_SECONDS = 3600
 # the stackoverflow pattern "/questions?/\d", since "questions?" also matches
 # the singular "question".
 #
-# Domain-specific paths keep the netloc in the pattern. Only the two generic
-# Substack shapes ("/post/", "/p/") stay netloc-agnostic, because a custom
-# domain on Substack is still a Substack post.
+# Every pattern is netloc-anchored. The old generic "/post/" and "/p/" shapes
+# were ambiguous: https://zhuanlan.zhihu.com/p/123 matched them too and was
+# reported as a Substack post. A Substack-hosted custom domain is already
+# covered by the `domain` signal (overlay in DOMAIN_TO_SUBCOLL).
 URL_PATH_PATTERNS: tuple[tuple[str, str, float], ...] = (
     (r"(^|\.)arxiv\.org/(abs|pdf)/\d",        "arxiv",        0.95),
     (r"(^|\.)youtube\.com/watch|^youtu\.be/", "youtube",      0.90),
@@ -85,8 +88,8 @@ URL_PATH_PATTERNS: tuple[tuple[str, str, float], ...] = (
     (r"(^|\.)bilibili\.com/video/BV",          "bilibili",     0.85),
     (r"(^|\.)xiaohongshu\.com/discovery/item/", "xhs",          0.85),
     (r"(^|\.)zhihu\.com/question/\d",          "zhihu",        0.80),
-    (r"/post/",                                "substack",     0.70),
-    (r"/p/",                                   "substack",     0.60),
+    (r"(^|\.)substack\.com/post/",              "substack",     0.90),
+    (r"(^|\.)substack\.com/p/",                 "substack",     0.90),
 )
 
 
@@ -157,13 +160,16 @@ def _signal_user_hint(article: ArticleInput) -> Optional[Signal]:
     )
 
 
-def _signal_domain(article: ArticleInput) -> Optional[Signal]:
-    """URL netloc → known platform, via zot.py's DOMAIN_TO_SUBCOLL."""
-    if not article.url:
+def _signal_domain(article: ArticleInput, domain_resolver=None) -> Optional[Signal]:
+    """URL netloc → known platform, via zot.py's DOMAIN_TO_SUBCOLL.
+
+    `domain_resolver` is injected by the caller (zot._domain_subcoll_name) so
+    this module never imports zot — see the module docstring.
+    """
+    if not article.url or domain_resolver is None:
         return None
     try:
-        import zot
-        sub = zot._domain_subcoll_name(article.url)
+        sub = domain_resolver(article.url)
     except Exception:  # noqa: BLE001 — signals must never raise
         return None
     if not sub:
@@ -198,12 +204,12 @@ def _signal_url_path(article: ArticleInput) -> Optional[Signal]:
     return None
 
 
-def _signal_body(article: ArticleInput) -> Optional[Signal]:
+def _signal_body(article: ArticleInput, keyword_extractor=None) -> Optional[Signal]:
     """Full article body — richest text signal, but only when available."""
     body = (article.body_text or "").strip()
     if len(body) < 80:
         return None
-    keywords = _top_keywords(body, limit=6)
+    keywords = _top_keywords(body, limit=6, keyword_extractor=keyword_extractor)
     if not keywords:
         return None
     return Signal(
@@ -214,12 +220,12 @@ def _signal_body(article: ArticleInput) -> Optional[Signal]:
     )
 
 
-def _signal_description(article: ArticleInput) -> Optional[Signal]:
+def _signal_description(article: ArticleInput, keyword_extractor=None) -> Optional[Signal]:
     """Meta description — often generic, so low weight."""
     desc = (article.description or "").strip()
     if len(desc) < 20:
         return None
-    keywords = _top_keywords(desc, limit=5)
+    keywords = _top_keywords(desc, limit=5, keyword_extractor=keyword_extractor)
     if not keywords:
         return None
     return Signal(
@@ -230,12 +236,12 @@ def _signal_description(article: ArticleInput) -> Optional[Signal]:
     )
 
 
-def _signal_title(article: ArticleInput) -> Optional[Signal]:
+def _signal_title(article: ArticleInput, keyword_extractor=None) -> Optional[Signal]:
     """Article title — short, so low weight, but always present."""
     title = (article.title or "").strip()
     if not title or title.lower().startswith("http"):
         return None
-    keywords = _top_keywords(title, limit=4)
+    keywords = _top_keywords(title, limit=4, keyword_extractor=keyword_extractor)
     if not keywords:
         return None
     return Signal(
@@ -246,41 +252,73 @@ def _signal_title(article: ArticleInput) -> Optional[Signal]:
     )
 
 
-def _top_keywords(text: str, limit: int = 5) -> list[str]:
-    """Top content words of a text (reuses zot.py's stopword-filtered extractor)."""
-    try:
-        import zot
-        words = zot._title_keywords(text)
-    except Exception:  # noqa: BLE001
+def _strip_diacritics(s: str) -> str:
+    """Local copy of zot._strip_diacritics — pulls it out of the import cycle."""
+    return "".join(ch for ch in unicodedata.normalize("NFD", s or "")
+                if not unicodedata.combining(ch))
+
+
+def _top_keywords(text: str, limit: int = 5, keyword_extractor=None) -> list[str]:
+    """Top content words of a text — deterministic ranking.
+
+    `keyword_extractor` is injected by the caller (zot._title_keywords): it
+    returns the stopword-filtered keyword *set*. Frequency comes from counting
+    tokens in this text, so the ordering is stable across PYTHONHASHSEED values
+    (the old code sorted a set by length only, which is order-unstable for
+    equal-length tokens and ignored frequency entirely).
+
+    Sort: (freq desc, length desc, alpha asc) — deterministic tiebreak.
+    """
+    if keyword_extractor is None:
         return []
-    # Drop very short / numeric tokens, keep the longest (most specific) first
-    useful = [w for w in words if len(w) >= 4 and not w.isdigit()]
-    return sorted(useful, key=len, reverse=True)[:limit]
+    allowed = keyword_extractor(text)
+    if not allowed:
+        return []
+    tokens = re.findall(r"[A-Za-z\u4e00-\u9fff]+", _strip_diacritics(text))
+    counts = Counter(
+        t.casefold() for t in tokens
+        if t.casefold() in allowed and len(t) >= 4 and not t.isdigit()
+    )
+    if not counts:
+        return []
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], -len(kv[0]), kv[0]))
+    return [w for w, _ in ranked[:limit]]
 
 
-def extract_signals(article: ArticleInput) -> list[Signal]:
+def extract_signals(
+    article: ArticleInput,
+    domain_resolver=None,
+    keyword_extractor=None,
+) -> list[Signal]:
     """Extract all available signals from an article.
 
     PR 2: 6 sources, each independent — one failing never blocks the others.
     Sources are returned in descending SOURCE_WEIGHTS order so the most
     reliable signal comes first in the diagnostic output.
 
+    Resolvers are INJECTED (zot._domain_subcoll_name / zot._title_keywords)
+    so this module never imports zot: `python3 scripts/zot.py …` runs zot.py
+    as __main__, and a plain `import zot` inside a signal extractor would load
+    a second copy of the module (a second Zotero client, a second collection
+    cache). It also avoids the module-level sys.exit(1) in zot.py, which
+    raises SystemExit and would otherwise escape an ``except Exception``.
+
     Never raises; returns [] on any error. Caller must handle empty case.
     """
     extractors = (
-        _signal_user_hint,
-        _signal_domain,
-        _signal_url_path,
-        _signal_body,
-        _signal_description,
-        _signal_title,
+        (_signal_user_hint, ()),
+        (_signal_domain, (domain_resolver,)),
+        (_signal_url_path, ()),
+        (_signal_body, (keyword_extractor,)),
+        (_signal_description, (keyword_extractor,)),
+        (_signal_title, (keyword_extractor,)),
     )
     signals: list[Signal] = []
-    for extractor in extractors:
+    for extractor, extra_args in extractors:
         try:
-            sig = extractor(article)
-        except Exception:  # noqa: BLE001 — a broken extractor must not
-            continue                   # take down the whole pipeline
+            sig = extractor(article, *extra_args)
+        except (Exception, SystemExit):  # noqa: BLE001 — a broken extractor
+            continue                     # must not take down the pipeline
         if sig is not None:
             signals.append(sig)
     signals.sort(key=lambda s: -SOURCE_WEIGHTS.get(s.source, 0.0))
@@ -409,6 +447,8 @@ def classify(
     text_keywords: Optional[set[str]] = None,
     extract_coll_keywords=None,
     url_title_guard=None,
+    domain_resolver=None,
+    keyword_extractor=None,
 ) -> ClassificationDecision:
     """Run full classification pipeline.
 
@@ -424,12 +464,20 @@ def classify(
                        once by the caller; see score_collection).
         extract_coll_keywords: callable (name → keyword set).
         url_title_guard: callable (title → bool), i.e. zot._is_url.
+        domain_resolver: callable (url → sub name | None), i.e.
+                         zot._domain_subcoll_name. Feeds the domain signal.
+        keyword_extractor: callable (text → set[str]), i.e. zot._title_keywords.
+                           Feeds body/description/title signals.
 
     Returns:
         ClassificationDecision with `chosen` field matching the legacy
         find_best_collection return shape (tuple | None).
     """
-    signals = extract_signals(article)
+    signals = extract_signals(
+        article,
+        domain_resolver=domain_resolver,
+        keyword_extractor=keyword_extractor,
+    )
     debug_log: list[str] = [f"signals: {len(signals)} extracted"]
 
     # Resolve the keyword helpers. The CLI path (zot.find_best_collection)
