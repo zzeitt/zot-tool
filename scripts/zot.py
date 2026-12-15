@@ -1125,7 +1125,31 @@ _BROWSER_HEADER_ARGS = [
 # 读是纯本地查询；写 fire-and-forget，任何失败都不阻塞归档。
 SITE_MEM_PREFIX = "zot-site:"
 SITE_MEM_PROJECT = os.environ.get("ZOTERO_SITE_MEM_PROJECT", "zot-tool")
-SITE_MEM_WORKER = os.environ.get("ZOTERO_SITE_MEM_WORKER", "http://127.0.0.1:37777")
+def _site_mem_worker_default():
+    """Resolve the claude-mem worker URL from its own settings, not a guess.
+
+    The default was hard-coded to 127.0.0.1:37777, but a real install sets
+    CLAUDE_MEM_WORKER_PORT (e.g. 37754) in ~/.claude-mem/settings.json — so
+    every _site_mem_post failed and the worker pipeline (dedup/chroma/sync)
+    was bypassed on every archive. Order: env override > settings.json > 37777.
+    """
+    env = os.environ.get("ZOTERO_SITE_MEM_WORKER")
+    if env:
+        return env
+    try:
+        settings = os.path.expanduser("~/.claude-mem/settings.json")
+        if os.path.exists(settings):
+            with open(settings, encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            port = cfg.get("CLAUDE_MEM_WORKER_PORT") or cfg.get("workerPort")
+            if port:
+                return f"http://127.0.0.1:{int(port)}"
+    except Exception:
+        pass
+    return "http://127.0.0.1:37777"
+
+
+SITE_MEM_WORKER = _site_mem_worker_default()
 
 
 def _site_mem_db():
@@ -1160,6 +1184,14 @@ def _site_file_load():
 
 
 def _site_file_save(domain, prof):
+    """Persist the store IN PLACE (no tmp+rename).
+
+    tmp + os.replace is the pattern v2.5.4 removed for tags.json: on Minis/iSH
+    the FileGuard treats "rename over an existing file" as a deletion, pops a
+    confirmation dialog, and a refused dialog aborts the write — every archive
+    retries, so it self-locks. open(path, "w") is neither an unlink nor a
+    rename-over and does not trigger the guard.
+    """
     path = _site_mem_file()
     store = _site_file_load()
     store[domain] = prof
@@ -1167,10 +1199,8 @@ def _site_file_save(domain, prof):
         parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8") as fh:
             json.dump(store, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
         return True
     except Exception:
         return False
@@ -1280,13 +1310,18 @@ def _claude_mem_profiles_all():
 
 
 def _site_profile_put(url, **fields):
-    """Merge fields into the site profile. Never raises, never blocks archiving."""
+    """Merge fields into the site profile. Returns True on a confirmed write.
+
+    Never raises and never blocks archiving — a storage failure must not stop
+    the archive — but it DOES report success/failure so callers (zot site set)
+    can tell the user the truth instead of always printing "Saved".
+    """
     domain = _site_domain(url)
     if not domain:
-        return
+        return False
     mode = _site_mem_mode()
     if mode == "off":
-        return
+        return False
     prof = _site_profile_get(url) or {"domain": domain}
     for k, v in fields.items():
         if v is not None:
@@ -1294,9 +1329,8 @@ def _site_profile_put(url, **fields):
     from datetime import datetime
     prof["updated"] = datetime.now().isoformat(timespec="seconds")
     if mode == "file":
-        _site_file_save(domain, prof)
-    else:
-        _claude_mem_profile_put(domain, prof)
+        return bool(_site_file_save(domain, prof))
+    return bool(_claude_mem_profile_put(domain, prof))
 
 
 def _claude_mem_profile_put(domain, prof):
@@ -1320,11 +1354,18 @@ def _claude_mem_profile_put(domain, prof):
     }
     if not _site_mem_post(payload):
         # worker 不在线时直接写它的库（同一张表，更新而非追加，避免堆积）
-        _site_mem_upsert(domain, text, payload["metadata"])
+        return bool(_site_mem_upsert(domain, text, payload["metadata"]))
+    return True
 
 
 def _site_mem_post(payload):
-    """POST to the claude-mem worker. Returns True when it accepted the write."""
+    """POST to the claude-mem worker. Returns True only when it confirms the write.
+
+    A 200 response is not enough: the /api/memory/save contract returns JSON
+    with ``success: true``. If the port is answered by some other service (a
+    web UI, a proxy) we would otherwise believe the write landed and skip
+    _site_mem_upsert — the profile would be silently lost.
+    """
     try:
         import urllib.request
         req = urllib.request.Request(
@@ -1332,8 +1373,12 @@ def _site_mem_post(payload):
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        urllib.request.urlopen(req, timeout=3).read()
-        return True
+        raw = urllib.request.urlopen(req, timeout=3).read()
+        try:
+            body = json.loads(raw)
+        except Exception:
+            return False
+        return bool(isinstance(body, dict) and body.get("success") is True)
     except Exception:
         return False
 
@@ -2934,8 +2979,18 @@ def _inline_stylesheets(html, base_url, timeout=20, max_total=6_000_000):
         html = html.replace(tag, "")
     if not chunks:
         return html
-    style = "<style>\n" + "\n".join(chunks) + "\n</style>\n</head>"
-    return html.replace("</head>", style, 1)
+    css_block = "<style>\n" + "\n".join(chunks) + "\n</style>\n"
+    # Case-insensitive </head>: minified/oddly-cased pages write </HEAD> and a
+    # plain .replace("</head>") is a no-op -> the stylesheet <link> is already
+    # stripped above, so the page would end up with NO styling at all. If there
+    # is no head, fall back to before <body>, else prepend.
+    m = re.search(r"</head\s*>", html, re.I)
+    if m:
+        return html[:m.start()] + css_block + html[m.start():]
+    m = re.search(r"<body[^>]*>", html, re.I)
+    if m:
+        return html[:m.start()] + css_block + html[m.start():]
+    return css_block + html
 
 
 def _looks_blocked(page):
@@ -3040,7 +3095,11 @@ def save_offline_copy(url, parent_item_key, title_hint=None, save_binary=None):
             print(f"🧠 Site memory: {_site_domain(url)} 上次 curl+内联CSS 成功，跳过 monolith")
         tmp = _download_html_with_headers(url)
         if not tmp:
-            _site_profile_put(url, offline="failed")
+            # A single transient failure (timeout, network blip) must NOT
+            # overwrite a learned offline=curl_css recipe — otherwise the next
+            # archive loses the fast path and re-runs monolith (240s) first.
+            # Keep the learned value and only record the error.
+            _site_profile_put(url, last_error="curl_css download failed")
             return None
         _site_profile_put(url, headers="browser", offline="curl_css")
         _last_offline_file = tmp
@@ -4848,6 +4907,17 @@ def archive_url(url, title_hint=None, tag_hints=None, save_offline=True):
     # 自动匹配的结果不回写，避免把误判学成"经验"。
     remembered_coll = (_site_profile_get(url) or {}).get("collection")
     if remembered_coll:
+        _forbidden = _get_forbidden_collection_keys()
+        _known = {c["key"] for c in _all_collections()}
+        if remembered_coll in _forbidden:
+            print(f"⚠️  Site memory collection {remembered_coll} is in a forbidden "
+                  f"(🙊Personal) collection — ignoring it")
+            remembered_coll = None
+        elif remembered_coll not in _known:
+            print(f"⚠️  Site memory collection {remembered_coll} no longer exists "
+                  f"— falling back to normal matching")
+            remembered_coll = None
+    if remembered_coll:
         coll_key = remembered_coll
         coll_name = f"site memory ({_site_domain(url)})"
         print(f"📁 Site memory collection: {coll_key} ({_site_domain(url)})")
@@ -5346,7 +5416,11 @@ def _site_set(target, pairs):
         return
     merged = dict(_site_profile_get(url) or {})
     merged.update(fields)
-    _site_profile_put(url, **fields)
+    ok = _site_profile_put(url, **fields)
+    if not ok:
+        print(f"❌ Failed to save site memory for {_site_domain(url)} "
+              f"(storage unreachable or ZOTERO_SITE_MEM=off)")
+        return
     print(f"🧠 Saved site memory: {_site_domain(url)}")
     for k in ("headers", "offline", "collection", "note"):
         if merged.get(k):
