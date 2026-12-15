@@ -216,6 +216,15 @@ def zot():
     import zot as zot_module
     yield zot_module
 
+    # Drop the dummy-identity module so a later test file that imports zot
+    # fresh (e.g. the integration suite's zot_mod fixture) is not handed
+    # this module — it was imported with ZOTERO_LIBRARY_ID=000000 + dummy-key,
+    # which would make every subsequent API call 400 "Invalid Authorization".
+    # Only evict if we are the one who imported it (a pre-existing module
+    # belongs to someone else, e.g. an integration test that ran first).
+    if sys.modules.get("zot") is zot_module:
+        sys.modules.pop("zot", None)
+
     for k, orig in saved.items():
         if orig is None:
             os.environ.pop(k, None)
