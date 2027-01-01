@@ -2824,7 +2824,7 @@ def _fit_note_under_limit(html):
     return re.sub(r'<img[^>]*>', lambda m: re.sub(r'\s(?:width|height)="[^"]*"', '', m.group(0)), html)
 
 
-def _prep_upload_file(src_path):
+def _prep_upload_file(src_path, temp_dir=None):
     """预处理待上传附件，返回 (upload_path, cleanup_path)。
 
     HTML（内嵌 base64 图）和单独图片文件（.jpg/.png/.webp 等）会被压缩；
@@ -2842,7 +2842,7 @@ def _prep_upload_file(src_path):
             return src_path, None
         if not changed:
             return src_path, None
-        fd, new_path = tempfile.mkstemp(suffix=".html", prefix="zot_compressed_")
+        fd, new_path = tempfile.mkstemp(suffix=".html", prefix="zot_compressed_", dir=temp_dir)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(new_html)
         return new_path, new_path
@@ -2856,7 +2856,7 @@ def _prep_upload_file(src_path):
             return src_path, None
         if len(compressed) >= len(data):
             return src_path, None
-        fd, new_path = tempfile.mkstemp(suffix=ext, prefix="zot_compressed_")
+        fd, new_path = tempfile.mkstemp(suffix=ext, prefix="zot_compressed_", dir=temp_dir)
         with os.fdopen(fd, "wb") as f:
             f.write(compressed)
         return new_path, new_path
@@ -2892,20 +2892,28 @@ def _upload_to_webdav(tmp_file_path, parent_item_key, url, webdav_url, webdav_us
         archive_filename: 存档在 ZIP 内的文件名，默认取 basename
         existing_key: 现有 attachment key，提供时做 in-place 更新而非新建
     """
+    # 不能用原文件旁的 <文件名>.zip，它可能是用户的备份。
+    # ZIP 和压缩副本都放在本次上传的临时目录，提前返回或抛异常也会清理。
+    with tempfile.TemporaryDirectory(prefix="zot_upload_") as temp_dir:
+        try:
+            upload_path, _ = _prep_upload_file(tmp_file_path, temp_dir)
+        except Exception as e:
+            print(f"⚠️  Image compression skipped: {e}")
+            upload_path = tmp_file_path
+
+        zip_path = os.path.join(temp_dir, "attachment.zip")
+        internal_name = archive_filename or os.path.basename(tmp_file_path)
+        return _upload_prepared_to_webdav(
+            upload_path, zip_path, internal_name, parent_item_key,
+            webdav_url, webdav_user, webdav_pass, content_type, existing_key,
+        )
+
+
+def _upload_prepared_to_webdav(upload_path, zip_path, internal_name, parent_item_key,
+                               webdav_url, webdav_user, webdav_pass, content_type, existing_key):
     import hashlib, zipfile
 
-    # 0. 图片压缩预处理：HTML 内嵌图 / 独立图片文件先压缩，其他二进制跳过。
-    #    返回 (upload_path, cleanup_path)：上传用 upload_path；cleanup_path 非 None
-    #    时是压缩生成的临时文件，上传完成后需删除。压缩失败自动回退原始文件。
-    try:
-        upload_path, cleanup_path = _prep_upload_file(tmp_file_path)
-    except Exception as e:
-        print(f"⚠️  Image compression skipped: {e}")
-        upload_path, cleanup_path = tmp_file_path, None
-
     # 1. 打包为 ZIP（Zotero 附件存储格式）
-    zip_path = tmp_file_path + ".zip"
-    internal_name = archive_filename or os.path.basename(tmp_file_path)
     # DEFLATED：默认是 ZIP_STORED（不压缩）。离线 HTML 里 base64 图占七成以上，
     # 实测 16MB → 10MB、9MB → 5.4MB，CPU 多花 1.7~7s，但更容易落在下面
     # curl PUT 的 60s 硬超时之内（大附件超时是历史事故）。
@@ -3024,15 +3032,6 @@ def _upload_to_webdav(tmp_file_path, parent_item_key, url, webdav_url, webdav_us
         print(f"⚠️  WebDAV PROP upload warning: {e}")
         _rollback_new_attachment(attach_key if created_now else None)
         return None
-
-    # 6. 清理临时 ZIP 文件 + 压缩临时文件（原始文件由调用方负责清理）
-    for f in [zip_path, cleanup_path]:
-        if f is None:
-            continue
-        try:
-            os.remove(f)
-        except OSError:
-            pass
 
     print(f"✅ Offline copy synced to WebDAV. Zotero client will recognize it on next sync.")
     return attach_key

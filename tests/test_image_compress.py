@@ -10,6 +10,9 @@ import base64
 import io
 import os
 import re
+import zipfile
+from unittest.mock import Mock
+
 import pytest
 from PIL import Image
 
@@ -215,6 +218,48 @@ class TestPrepUploadFile:
 
         assert upload_path == str(src)
         assert cleanup_path is None
+
+
+@pytest.mark.parametrize("existing_key", [None, "existing"])
+@pytest.mark.parametrize("fail_put", [False, True])
+def test_webdav_preserves_local_files(zot, tmp_path, monkeypatch, existing_key, fail_put):
+    """Neither attach nor reattach owns the caller's adjacent .zip backup."""
+    src = tmp_path / "page.html"
+    src.write_bytes(b"original page")
+    backup = tmp_path / "page.html.zip"
+    with zipfile.ZipFile(backup, "w") as archive:
+        archive.writestr("older.html", b"previous backup")
+    original_zip = backup.read_bytes()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(zot.tempfile, "tempdir", str(scratch))
+    monkeypatch.setattr(zot, "_compress_images_in_html", lambda html: ("smaller", True))
+
+    client = Mock(endpoint="https://example.org", library_type="users", library_id="0")
+    client.create_items.return_value = {"successful": {"0": {"key": "new"}}}
+    client.item.return_value = {"data": {"version": 1}}
+    client.default_headers.return_value = {}
+    monkeypatch.setattr(zot, "zot", client)
+    uploads = []
+
+    def curl(args, **kwargs):
+        if args[-1].endswith(".zip") and "PUT" in args:
+            with zipfile.ZipFile(args[-2][1:]) as archive:
+                uploads.append((archive.namelist(), archive.read("article.html"),
+                                archive.getinfo("article.html").compress_type))
+            if fail_put:
+                return Mock(returncode=1, stderr="simulated failure")
+        return Mock(returncode=0, stdout="200")
+
+    monkeypatch.setattr(zot.subprocess, "run", curl)
+    result = zot._upload_to_webdav(str(src), "parent", "", "https://example.org/", "", "",
+                                   archive_filename="article.html", existing_key=existing_key)
+
+    assert result == (None if fail_put else existing_key or "new")
+    assert uploads == [(["article.html"], b"smaller", zipfile.ZIP_DEFLATED)]
+    assert src.read_bytes() == b"original page"
+    assert backup.read_bytes() == original_zip
+    assert not list(scratch.iterdir())
 
 
 # ---------------------------------------------------------------------------
